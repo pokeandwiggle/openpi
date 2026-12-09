@@ -1,4 +1,5 @@
 import logging
+from typing import Any, Protocol
 
 import einops
 import flax.nnx as nnx
@@ -14,6 +15,21 @@ import openpi.models.siglip as _siglip
 from openpi.shared import array_typing as at
 
 logger = logging.getLogger("openpi")
+
+
+class Guidance(Protocol):
+    """What `Pi0.sample_actions` adds to the flow's velocity; see its `guidance` argument."""
+
+    def condition(
+        self,
+        observation: _model.Observation,
+        prefix_out: at.Float[at.Array, "b p emb"],
+        prefix_mask: at.Bool[at.Array, "b p"],
+    ) -> Any: ...
+
+    def velocity(
+        self, condition: Any, x_t: at.Float[at.Array, "b ah ad"], time: at.Float[at.Array, " b"]
+    ) -> at.Float[at.Array, "b ah ad"]: ...
 
 
 def make_attn_mask(input_mask, mask_ar):
@@ -273,6 +289,13 @@ class Pi0(_model.BaseModel):
         # nothing about one call, so a model still carrying it (the training graph, sampled for a
         # held-out check) behaves exactly like the unconditioned baseline.
         action_prefix: at.Float[at.Array, "b ah ad"] | None = None,
+        # Steers the flow: an object whose `condition(observation, prefix_out, prefix_mask)` is
+        # called once, with the preprocessed observation and the PaliGemma prefix's last-layer
+        # outputs and input mask, and whose `velocity(condition, x_t, time)` is added to the
+        # model's velocity at every step (x_t (b, ah, ad), time (b,), in this function's
+        # convention: t=1 is noise). A given action prefix stays pinned under it. Passed through
+        # jit, it must be a pytree.
+        guidance: Guidance | None = None,
     ) -> _model.Actions:
         if self.rtc_delay is None and action_prefix is not None:
             raise ValueError("action_prefix requires the model to be configured with rtc_delay")
@@ -295,7 +318,10 @@ class Pi0(_model.BaseModel):
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         prefix_attn_mask = make_attn_mask(prefix_mask, prefix_ar_mask)
         positions = jnp.cumsum(prefix_mask, axis=1) - 1
-        _, kv_cache = self.PaliGemma.llm([prefix_tokens, None], mask=prefix_attn_mask, positions=positions)
+        (prefix_out, _), kv_cache = self.PaliGemma.llm(
+            [prefix_tokens, None], mask=prefix_attn_mask, positions=positions
+        )
+        guidance_condition = None if guidance is None else guidance.condition(observation, prefix_out, prefix_mask)
 
         def step(carry):
             x_t, time = carry
@@ -332,6 +358,8 @@ class Pi0(_model.BaseModel):
             )
             assert prefix_out is None
             v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+            if guidance is not None:
+                v_t = v_t + guidance.velocity(guidance_condition, x_t, jnp.broadcast_to(time, batch_size))
 
             return x_t + dt * v_t, time + dt
 

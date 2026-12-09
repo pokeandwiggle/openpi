@@ -133,3 +133,62 @@ def test_sample_actions_refuses_a_prefix_without_rtc_delay():
 
     with pytest.raises(ValueError, match="rtc_delay"):
         model.sample_actions(key, obs, num_steps=1, action_prefix=jnp.zeros((1, 8, 4)))
+
+
+class _ConstantGuidance:
+    """Adds `scale` times the mean of the prefix outputs to every entry of the velocity."""
+
+    def __init__(self, scale: float):
+        self.scale = scale
+
+    def condition(self, observation, prefix_out, prefix_mask):
+        assert prefix_out.shape[:2] == prefix_mask.shape
+        assert prefix_out.shape[0] == observation.state.shape[0]
+        return self.scale * jnp.mean(prefix_out.astype(jnp.float32))
+
+    def velocity(self, condition, x_t, time):
+        assert time.shape == x_t.shape[:1]
+        return jnp.full(x_t.shape, condition)
+
+
+def test_sample_actions_with_zero_guidance_matches_the_unguided_model():
+    key = jax.random.key(0)
+    model = _tiny_config().create(key)
+    obs = _tiny_config().fake_obs(1)
+    noise = jax.random.normal(jax.random.key(1), (1, 8, 4))
+
+    guided = model.sample_actions(key, obs, num_steps=2, noise=noise, guidance=_ConstantGuidance(0.0))
+    baseline = model.sample_actions(key, obs, num_steps=2, noise=noise)
+    assert jnp.array_equal(guided, baseline)
+
+
+def test_sample_actions_adds_the_guidance_to_the_velocity():
+    # One Euler step from t=1 is x_0 = noise - velocity(noise), so what guidance adds to the
+    # velocity is what it takes off the chunk; the prefix outputs it was conditioned on are the
+    # ones the model computed for this observation.
+    key = jax.random.key(0)
+    model = _tiny_config().create(key)
+    obs = _tiny_config().fake_obs(1)
+    noise = jax.random.normal(jax.random.key(1), (1, 8, 4))
+    seen = {}
+
+    class Recording(_ConstantGuidance):
+        def condition(self, observation, prefix_out, prefix_mask):
+            seen["condition"] = super().condition(observation, prefix_out, prefix_mask)
+            return seen["condition"]
+
+    guided = model.sample_actions(key, obs, num_steps=1, noise=noise, guidance=Recording(1.0))
+    baseline = model.sample_actions(key, obs, num_steps=1, noise=noise)
+    assert seen["condition"] != 0
+    assert jnp.allclose(guided, baseline - seen["condition"], atol=1e-5)
+
+
+def test_sample_actions_keeps_a_given_prefix_under_guidance():
+    key = jax.random.key(0)
+    model = _tiny_config(rtc_delay=2).create(key)
+    obs = _tiny_config().fake_obs(1)
+    prefix = jnp.zeros((1, 8, 4)).at[:, :2].set(0.5)
+
+    actions = model.sample_actions(key, obs, num_steps=2, action_prefix=prefix, guidance=_ConstantGuidance(1.0))
+
+    assert jnp.array_equal(actions[:, :2], prefix[:, :2])
